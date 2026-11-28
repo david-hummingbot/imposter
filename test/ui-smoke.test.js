@@ -27,6 +27,39 @@ let fails = 0;
 const check = (n, c, d) => { console.log(`${c ? '  PASS' : '  FAIL'}  ${n}${c ? '' : '  <-- ' + (d || '')}`); if (!c) fails++; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+async function openGamePage(url) {
+    const errors = [];
+    const vc = new VirtualConsole();
+    vc.on('jsdomError', e => errors.push(String(e.message || e)));
+    vc.on('error', (...a) => errors.push(a.map(String).join(' ')));
+    const dom = await JSDOM.fromURL(url, {
+        runScripts: 'dangerously',
+        resources: {
+            interceptors: [
+                requestInterceptor((request) => {
+                    if (!request.url.startsWith(url)) {
+                        return new Response('', { headers: { 'Content-Type': 'text/css' } });
+                    }
+                }),
+            ],
+        },
+        pretendToBeVisual: true,
+        virtualConsole: vc,
+    });
+    const w = dom.window;
+    const doc = w.document;
+    w.confirm = () => true;
+    await waitFor(() => w.io && doc.getElementById('btn-create'), 'page scripts loaded');
+    await sleep(900);
+    return {
+        dom,
+        w,
+        doc,
+        errors,
+        activeId: () => (doc.querySelector('.screen.active') || {}).id,
+    };
+}
+
 const srv = spawn(process.execPath, [path.join(REPO, 'server.js')], {
     env: { ...process.env, PORT: String(PORT), DATA_DIR: dataDir },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -115,6 +148,14 @@ async function waitFor(pred, label, ms = 6000) {
     await waitFor(() => activeId() === 'screen-assignment', 'assignment screen');
     const word = (d.querySelector('#assign-content .word-display') || {}).textContent || '';
     check('assignment screen shows a secret word', word.trim().length > 0, JSON.stringify(word));
+    await waitFor(() => p2.S && p2.S.phase === 'assignment' && p2.S.you, 'p2 assignment');
+    const adaIsImpostor = p2.S.you.isImpostor === false;
+    const adaBadge = d.querySelector('#assign-content .impostor-role');
+    check('this player sees an Impostor label exactly when they are the Impostor',
+        adaIsImpostor
+            ? !!(adaBadge && adaBadge.textContent.trim() === 'Impostor' && !adaBadge.hidden)
+            : adaBadge == null && !/Impostor/.test(d.getElementById('assign-content').textContent),
+        `adaIsImpostor=${adaIsImpostor} badge=${adaBadge && adaBadge.textContent}`);
 
     // Measure how long Continue stays disabled rather than sampling it at an
     // arbitrary instant: a stalled event loop could otherwise let the delay
@@ -233,6 +274,128 @@ async function waitFor(pred, label, ms = 6000) {
 
     dom2.window.close();
     p2.close();
+
+    // ── The label is private: exactly one real page shows it, and only to them ──
+    // The check above follows whoever the server picked in the main game, so it
+    // only ever exercises one side. Two pages in a fresh room cover both.
+    console.log('\n=== Impostor label is visible only to the Impostor ===');
+    const hostPage = await openGamePage(URL);
+    const otherPage = await openGamePage(URL);
+    hostPage.doc.getElementById('input-name').value = 'Cara';
+    hostPage.doc.getElementById('btn-create').click();
+    await waitFor(() => hostPage.activeId() === 'screen-lobby', 'role-label lobby');
+    const roleCode = hostPage.doc.getElementById('lobby-code').textContent.trim();
+    otherPage.doc.getElementById('input-name').value = 'Drew';
+    otherPage.doc.getElementById('input-code').value = roleCode;
+    otherPage.doc.getElementById('btn-join').click();
+    await waitFor(() => otherPage.activeId() === 'screen-lobby', 'second player lobby');
+    await waitFor(() => hostPage.doc.getElementById('btn-start').disabled === false, 'start enabled for role check');
+    hostPage.doc.getElementById('btn-start').click();
+    await waitFor(() => hostPage.activeId() === 'screen-assignment'
+        && otherPage.activeId() === 'screen-assignment', 'both players assigned');
+
+    const badgeText = (doc) => {
+        const el = doc.querySelector('#screen-assignment.active #assign-content .impostor-role');
+        if (!el || el.hidden) return '';
+        return el.textContent.trim();
+    };
+    const hostBadge = badgeText(hostPage.doc);
+    const otherBadge = badgeText(otherPage.doc);
+    const shown = [hostBadge, otherBadge].filter(Boolean);
+    check('exactly one player sees an Impostor label on their own assignment card',
+        shown.length === 1 && shown[0] === 'Impostor',
+        JSON.stringify({ hostBadge, otherBadge }));
+
+    const impostorDoc = hostBadge ? hostPage.doc : otherPage.doc;
+    const crewDoc = hostBadge ? otherPage.doc : hostPage.doc;
+    const impostorName = hostBadge ? 'Cara' : 'Drew';
+    check('the other player\'s assignment card does not mention Impostor',
+        !crewDoc.querySelector('#assign-content .impostor-role')
+        && !/Impostor/.test(crewDoc.getElementById('assign-content').textContent));
+    const impostorWord = impostorDoc.querySelector('#assign-content .word-display');
+    const crewWord = crewDoc.querySelector('#assign-content .word-display');
+    check('the Impostor word uses the impostor style and the crew word stays civilian',
+        !!(impostorWord && impostorWord.classList.contains('impostor')
+            && crewWord && crewWord.classList.contains('civilian')
+            && impostorWord.textContent !== crewWord.textContent),
+        JSON.stringify({ impostor: impostorWord && impostorWord.textContent, crew: crewWord && crewWord.textContent }));
+    const badgeEl = impostorDoc.querySelector('#assign-content .impostor-role');
+    const badgeStyle = impostorDoc.defaultView.getComputedStyle(badgeEl);
+    const impostorToken = impostorDoc.defaultView.getComputedStyle(impostorDoc.documentElement)
+        .getPropertyValue('--impostor').trim();
+    let badgeBackground = '';
+    for (const sheet of impostorDoc.styleSheets) {
+        let rules;
+        try { rules = sheet.cssRules; } catch { continue; }
+        for (const rule of rules) {
+            if (rule.selectorText === '.impostor-role') badgeBackground = rule.style.background;
+        }
+    }
+    check('the Impostor label uses the product impostor color',
+        badgeStyle.color === 'rgb(255, 255, 255)'
+        && badgeStyle.fontWeight === '800'
+        && badgeStyle.textTransform === 'uppercase'
+        && badgeStyle.letterSpacing === '2.5px'
+        && impostorToken === '#ef4444'
+        && badgeBackground === 'var(--impostor)',
+        `color=${badgeStyle.color} weight=${badgeStyle.fontWeight} transform=${badgeStyle.textTransform} letter=${badgeStyle.letterSpacing} token=${impostorToken} bg=${badgeBackground}`);
+
+    await waitFor(() => !hostPage.doc.getElementById('btn-continue').disabled
+        && !otherPage.doc.getElementById('btn-continue').disabled, 'both can continue', 8000);
+    hostPage.doc.getElementById('btn-continue').click();
+    otherPage.doc.getElementById('btn-continue').click();
+    await waitFor(() => hostPage.activeId() === 'screen-describe'
+        && otherPage.activeId() === 'screen-describe', 'both describing');
+
+    const describeText = (doc) => {
+        const el = doc.querySelector('#screen-describe.active #describe-role');
+        if (!el || el.hidden) return '';
+        return el.textContent.trim();
+    };
+    check('the Impostor still sees the label while writing a clue',
+        describeText(impostorDoc) === 'Impostor');
+    check('the crew clue screen does not show an Impostor label',
+        describeText(crewDoc) === ''
+        && !/Impostor/.test(crewDoc.getElementById('screen-describe').textContent));
+
+    impostorDoc.getElementById('input-description').value = 'vague';
+    crewDoc.getElementById('input-description').value = 'specific';
+    impostorDoc.getElementById('btn-submit-text').click();
+    crewDoc.getElementById('btn-submit-text').click();
+    await waitFor(() => hostPage.activeId() === 'screen-evidence'
+        && otherPage.activeId() === 'screen-evidence', 'both on the board');
+
+    const visibleBadges = (doc) => [...doc.querySelectorAll('.impostor-role')].filter((el) => {
+        if (el.hidden || !el.textContent.trim()) return false;
+        const screen = el.closest('.screen');
+        return !!(screen && screen.classList.contains('active'));
+    });
+    check('the discussion board does not show an Impostor label to either player',
+        visibleBadges(hostPage.doc).length === 0 && visibleBadges(otherPage.doc).length === 0);
+    check('clue rows are not marked as the Impostor before the reveal',
+        hostPage.doc.querySelectorAll('#evidence-list .impostor-highlight').length === 0
+        && otherPage.doc.querySelectorAll('#evidence-list .impostor-highlight').length === 0
+        && !/Impostor/.test(hostPage.doc.getElementById('evidence-list').textContent)
+        && !/Impostor/.test(otherPage.doc.getElementById('evidence-list').textContent));
+
+    await waitFor(() => hostPage.doc.getElementById('btn-finish-game').style.display !== 'none', 'force reveal shown');
+    hostPage.doc.getElementById('btn-finish-game').click();
+    await waitFor(() => hostPage.activeId() === 'screen-reveal'
+        && otherPage.activeId() === 'screen-reveal', 'both revealed');
+    check('after the reveal both players are shown who the Impostor was',
+        hostPage.doc.getElementById('reveal-impostor').textContent.trim() === impostorName
+        && otherPage.doc.getElementById('reveal-impostor').textContent.trim() === impostorName,
+        JSON.stringify({
+            host: hostPage.doc.getElementById('reveal-impostor').textContent,
+            other: otherPage.doc.getElementById('reveal-impostor').textContent,
+            expected: impostorName,
+        }));
+    check('role-label pages have no errors',
+        hostPage.errors.length === 0 && otherPage.errors.length === 0,
+        hostPage.errors.concat(otherPage.errors).join(' | '));
+
+    hostPage.dom.window.close();
+    otherPage.dom.window.close();
     console.log(`\n${fails === 0 ? '✓ UI SMOKE PASS' : '✗ ' + fails + ' FAILURE(S)'}\n`);
     process.exit(fails ? 1 : 0);
 })().catch(e => { console.error('\nSMOKE ERROR:', e.message); console.error(log.slice(-1500)); process.exit(2); });

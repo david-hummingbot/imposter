@@ -198,6 +198,7 @@ const btnContinue = document.getElementById('btn-continue');
 const inputDescription = document.getElementById('input-description');
 const btnSubmitText = document.getElementById('btn-submit-text');
 const submitStatus = document.getElementById('submit-status');
+const describeRole = document.getElementById('describe-role');
 const describeHostActions = document.getElementById('describe-host-actions');
 const btnForceAdvance = document.getElementById('btn-force-advance');
 
@@ -505,14 +506,17 @@ function updateLobbyQr(code) {
 
 function renderAssignment() {
     const extraRound = (S.round || 1) > 1;
-    // Identical copy and styling for everyone, so the impostor can't be spotted
-    // from the shape of their own UI.
-    const sig = `${S.round}:${S.you.word || ''}`;
+    // Role is private: `you.isImpostor` exists only on this player's snapshot.
+    // The label is rendered here, never onto another player's row.
+    const impostor = !!S.you.isImpostor;
+    const sig = `${S.round}:${impostor ? 1 : 0}:${S.you.word || ''}`;
     if (assignContent.dataset.sig !== sig) {
         assignContent.dataset.sig = sig;
+        const badge = impostor ? '<p class="impostor-role" role="status">Impostor</p>' : '';
         assignContent.innerHTML = `
+      ${badge}
       <p class="role-label">${extraRound ? 'Same word — add another clue!' : 'The secret word is'}</p>
-      <div class="word-display civilian">${escapeHtml(S.you.word || '')}</div>
+      <div class="word-display ${impostor ? 'impostor' : 'civilian'}">${escapeHtml(S.you.word || '')}</div>
       <p class="hint">${extraRound ? 'Give one more descriptive clue.' : 'Describe it without being too obvious!'}</p>
     `;
     }
@@ -524,6 +528,15 @@ function renderAssignment() {
 // ─── Describe ───
 
 function renderDescribe() {
+    // Same private flag as the assignment card. Cleared for everyone else, and
+    // the server stops sending it once clues are in — so this cannot identify
+    // the Impostor on the shared board.
+    if (describeRole) {
+        const show = !!S.you.isImpostor;
+        describeRole.hidden = !show;
+        describeRole.textContent = show ? 'Impostor' : '';
+    }
+
     const sending = pending('submit-description');
     const submitted = S.you.hasSubmitted;
 

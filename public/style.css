@@ -482,6 +482,30 @@ select {
   margin-bottom: 4px;
 }
 
+/* Role chip for the player who is the Impostor. Same red as the reveal
+   ("The Impostor was") and the same uppercase tracking as the Host badge,
+   large enough that the role is obvious on their own card. The client draws
+   this only from that player's private snapshot. */
+.impostor-role {
+  width: fit-content;
+  margin: 0 auto 4px;
+  padding: 6px 16px;
+  border-radius: 999px;
+  font-size: 0.95rem;
+  font-weight: 800;
+  letter-spacing: 2.5px;
+  text-transform: uppercase;
+  color: #fff;
+  background: var(--impostor);
+  border: 1px solid var(--impostor);
+  box-shadow: 0 4px 16px rgba(239, 68, 68, 0.35);
+  text-align: center;
+}
+
+.impostor-role[hidden] {
+  display: none !important;
+}
+
 @keyframes pulse {
 
   0%,
